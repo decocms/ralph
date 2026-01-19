@@ -1,0 +1,88 @@
+# Ralph Helm Chart Values
+# 
+# Usage:
+#   helm install ralph-job ./charts/ralph \
+#     --set job.repo="git@github.com:owner/repo.git" \
+#     --set job.issueId="42" \
+#     --set job.branch="fix/issue-42"
+
+# Job parameters (required)
+job:
+  # Target repository URL (SSH format)
+  repo: ""
+  # GitHub issue ID
+  issueId: ""
+  # Branch name for commits
+  branch: ""
+  # Optional: Issue source repo for cross-repo issues (e.g., "org/repo")
+  issueSource: ""
+
+# Container image
+image:
+  repository: ghcr.io/decocms/ralph
+  tag: latest
+  pullPolicy: Always
+
+# Resource limits
+resources:
+  requests:
+    memory: "512Mi"
+    cpu: "500m"
+  limits:
+    memory: "2Gi"
+    cpu: "2000m"
+
+# Claude Code settings
+claude:
+  maxIterations: 10
+  iterationDelay: 5
+
+# Secrets configuration
+secrets:
+  # Name of the secret containing github-token and anthropic-api-key
+  apiSecretName: ralph-secrets
+  # Name of the secret containing ssh-private-key
+  sshSecretName: ralph-ssh-key
+  # Set to true to create secrets from values (not recommended for production)
+  create: false
+  # Only used if secrets.create is true
+  githubToken: ""
+  anthropicApiKey: ""
+  sshPrivateKey: ""
+
+# SSH configuration
+ssh:
+  # Create ConfigMap with SSH config
+  createConfig: true
+  # Known hosts (github.com is added automatically)
+  knownHosts: ""
+
+# Job settings
+jobSettings:
+  # Retry count (0 = no retries)
+  backoffLimit: 0
+  # Auto-delete job after completion (seconds)
+  ttlSecondsAfterFinished: 3600
+  # Pod restart policy
+  restartPolicy: Never
+
+# Security context
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+# Additional environment variables
+extraEnv: []
+#  - name: MY_VAR
+#    value: "my-value"
+
+# Node selector
+nodeSelector: {}
+
+# Tolerations
+tolerations: []
+
+# Affinity rules
+affinity: {}
+

@@ -1,0 +1,92 @@
+{{- if and .Values.job.repo .Values.job.issueId .Values.job.branch }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ralph.jobName" . }}
+  labels:
+    {{- include "ralph.labels" . | nindent 4 }}
+    ralph.io/issue: {{ .Values.job.issueId | quote }}
+spec:
+  backoffLimit: {{ .Values.jobSettings.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.jobSettings.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "ralph.selectorLabels" . | nindent 8 }}
+    spec:
+      restartPolicy: {{ .Values.jobSettings.restartPolicy }}
+      securityContext:
+        runAsUser: {{ .Values.securityContext.runAsUser }}
+        runAsGroup: {{ .Values.securityContext.runAsGroup }}
+        fsGroup: {{ .Values.securityContext.fsGroup }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: ralph
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args:
+        - {{ .Values.job.repo | quote }}
+        - {{ .Values.job.issueId | quote }}
+        - {{ .Values.job.branch | quote }}
+        {{- if .Values.job.issueSource }}
+        - {{ .Values.job.issueSource | quote }}
+        {{- end }}
+        env:
+        - name: GITHUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.secrets.apiSecretName }}
+              key: github-token
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.secrets.apiSecretName }}
+              key: anthropic-api-key
+        - name: MAX_ITERATIONS
+          value: {{ .Values.claude.maxIterations | quote }}
+        - name: ITERATION_DELAY
+          value: {{ .Values.claude.iterationDelay | quote }}
+        - name: HOME
+          value: "/home/node"
+        {{- with .Values.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        volumeMounts:
+        - name: ssh-key
+          mountPath: /home/node/.ssh/id_rsa
+          subPath: ssh-private-key
+          readOnly: true
+        {{- if .Values.ssh.createConfig }}
+        - name: ssh-config
+          mountPath: /home/node/.ssh/config
+          subPath: config
+          readOnly: true
+        {{- end }}
+      volumes:
+      - name: ssh-key
+        secret:
+          secretName: {{ .Values.secrets.sshSecretName }}
+          defaultMode: 0600
+      {{- if .Values.ssh.createConfig }}
+      - name: ssh-config
+        configMap:
+          name: {{ include "ralph.fullname" . }}-ssh-config
+          defaultMode: 0644
+      {{- end }}
+{{- else }}
+{{- fail "job.repo, job.issueId, and job.branch are required" }}
+{{- end }}
+

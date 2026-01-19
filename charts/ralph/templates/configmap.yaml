@@ -1,0 +1,16 @@
+{{- if .Values.ssh.createConfig }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ralph.fullname" . }}-ssh-config
+  labels:
+    {{- include "ralph.labels" . | nindent 4 }}
+data:
+  config: |
+    Host github.com
+      HostName github.com
+      User git
+      IdentityFile /home/node/.ssh/id_rsa
+      StrictHostKeyChecking accept-new
+{{- end }}
+

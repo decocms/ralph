@@ -1,0 +1,42 @@
+# Secrets - NEVER commit these
+*.pem
+*.key
+**/secrets/*.yaml
+secrets.local.yaml
+.env
+.env.*
+
+# Helm
+charts/ralph/charts/
+*.tgz
+
+# Local config
+values.local.yaml
+values-*.local.yaml
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+
+# Key files
+key.json
+key
+*.private
+id_rsa
+id_ed25519
