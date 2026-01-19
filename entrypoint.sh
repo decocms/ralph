@@ -32,6 +32,17 @@ ITERATION_DELAY="${ITERATION_DELAY:-5}"
 WORKDIR="${WORKDIR:-/tmp/ralph-workspace}"
 COMPLETION_MARKER=":::TASK_COMPLETE:::"
 
+# Fork tracking variables (set during execution)
+USING_FORK=false
+FORK_OWNER=""
+FORK_URL=""
+UPSTREAM_OWNER_REPO=""
+PR_URL=""
+
+# Cost tracking
+TOTAL_INPUT_TOKENS=0
+TOTAL_OUTPUT_TOKENS=0
+
 # Validate arguments
 if [ $# -lt 3 ] || [ $# -gt 4 ]; then
     echo "Usage: $0 <repo_url> <issue_id> <branch_name> [issue_source]"
@@ -224,6 +235,117 @@ setup_ssh() {
     fi
 }
 
+# Setup GitHub CLI authentication
+setup_gh_cli() {
+    log_info "Setting up GitHub CLI authentication..."
+    
+    # gh CLI uses GITHUB_TOKEN env var automatically, but we can also set it explicitly
+    echo "${GITHUB_TOKEN}" | gh auth login --with-token 2>/dev/null || {
+        log_warn "gh auth login returned non-zero, but may still work with GITHUB_TOKEN"
+    }
+    
+    # Verify authentication
+    if gh auth status &>/dev/null; then
+        log_success "GitHub CLI authenticated successfully"
+    else
+        log_warn "GitHub CLI authentication status unclear, proceeding anyway"
+    fi
+}
+
+# Check if user has write access to repository
+check_write_access() {
+    local owner_repo="$1"
+    
+    log_info "Checking write access to ${owner_repo}..."
+    
+    # Use GitHub API to check permissions
+    local response
+    response=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github.v3+json" \
+        "https://api.github.com/repos/${owner_repo}")
+    
+    # Check if we have push permission
+    local can_push
+    can_push=$(echo "$response" | jq -r '.permissions.push // false')
+    
+    if [ "$can_push" = "true" ]; then
+        log_success "Write access confirmed for ${owner_repo}"
+        return 0
+    else
+        log_info "No write access to ${owner_repo}"
+        return 1
+    fi
+}
+
+# Get authenticated user's login
+get_current_user() {
+    local response
+    response=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github.v3+json" \
+        "https://api.github.com/user")
+    
+    echo "$response" | jq -r '.login'
+}
+
+# Fork repository if needed
+fork_repo_if_needed() {
+    local owner_repo="$1"
+    
+    # First, check if we have write access
+    if check_write_access "$owner_repo"; then
+        USING_FORK=false
+        log_info "Using direct push (write access confirmed)"
+        return 0
+    fi
+    
+    log_info "No write access, attempting to fork repository..."
+    
+    # Get current user
+    FORK_OWNER=$(get_current_user)
+    if [ -z "$FORK_OWNER" ] || [ "$FORK_OWNER" = "null" ]; then
+        log_error "Could not determine authenticated user"
+        exit 1
+    fi
+    log_info "Authenticated as: ${FORK_OWNER}"
+    
+    # Extract repo name from owner/repo
+    local repo_name
+    repo_name=$(echo "$owner_repo" | cut -d'/' -f2)
+    
+    # Check if fork already exists
+    local fork_check
+    fork_check=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github.v3+json" \
+        "https://api.github.com/repos/${FORK_OWNER}/${repo_name}")
+    
+    local fork_exists
+    fork_exists=$(echo "$fork_check" | jq -r '.fork // false')
+    
+    if [ "$fork_exists" = "true" ]; then
+        log_info "Fork already exists at ${FORK_OWNER}/${repo_name}"
+    else
+        log_info "Creating fork of ${owner_repo}..."
+        
+        # Create fork using gh CLI
+        if ! gh repo fork "$owner_repo" --clone=false; then
+            log_error "Failed to create fork"
+            exit 1
+        fi
+        
+        log_success "Fork created successfully"
+        
+        # Wait for fork to be ready
+        log_info "Waiting for fork to be ready..."
+        sleep 5
+    fi
+    
+    USING_FORK=true
+    FORK_URL="git@github.com:${FORK_OWNER}/${repo_name}.git"
+    UPSTREAM_OWNER_REPO="$owner_repo"
+    
+    log_success "Will use fork: ${FORK_URL}"
+}
+
 # Clone repository
 clone_repo() {
     local repo_url="$1"
@@ -325,6 +447,242 @@ This commit addresses the requirements specified in ${issue_ref}."
     log_success "Changes pushed successfully!"
 }
 
+# Create pull request
+create_pull_request() {
+    local issue_id="$1"
+    local branch_name="$2"
+    local issue_source="${3:-}"
+    local target_owner_repo="$4"
+    local issue_title="$5"
+    
+    log_info "Creating pull request..."
+    
+    # Build issue reference for PR
+    local issue_ref
+    if [ -n "$issue_source" ]; then
+        issue_ref="https://github.com/${issue_source}/issues/${issue_id}"
+    else
+        issue_ref="#${issue_id}"
+    fi
+    
+    # Get default branch of target repo
+    local default_branch
+    default_branch=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github.v3+json" \
+        "https://api.github.com/repos/${target_owner_repo}" | jq -r '.default_branch')
+    
+    if [ -z "$default_branch" ] || [ "$default_branch" = "null" ]; then
+        default_branch="main"
+    fi
+    log_info "Target default branch: ${default_branch}"
+    
+    # Build PR title and body
+    local pr_title="Fixes ${issue_ref}: ${issue_title}"
+    local pr_body="## Summary
+
+This pull request implements a solution for ${issue_ref}.
+
+## Issue Reference
+${issue_ref}
+
+## Implementation
+Automated implementation by Ralph Bot using Claude Code.
+
+---
+*This PR was created automatically by [Ralph](https://github.com/decocms/ralph).*"
+    
+    local pr_response
+    
+    if [ "$USING_FORK" = true ]; then
+        log_info "Creating PR from fork ${FORK_OWNER}:${branch_name} to ${target_owner_repo}:${default_branch}"
+        
+        # Create PR from fork to upstream
+        pr_response=$(gh pr create \
+            --repo "$target_owner_repo" \
+            --head "${FORK_OWNER}:${branch_name}" \
+            --base "$default_branch" \
+            --title "$pr_title" \
+            --body "$pr_body" 2>&1) || {
+            log_warn "gh pr create returned non-zero exit code"
+            log_warn "Response: $pr_response"
+        }
+    else
+        log_info "Creating PR from ${branch_name} to ${default_branch} in ${target_owner_repo}"
+        
+        # Create PR within same repo
+        pr_response=$(gh pr create \
+            --repo "$target_owner_repo" \
+            --head "$branch_name" \
+            --base "$default_branch" \
+            --title "$pr_title" \
+            --body "$pr_body" 2>&1) || {
+            log_warn "gh pr create returned non-zero exit code"
+            log_warn "Response: $pr_response"
+        }
+    fi
+    
+    # Extract PR URL from response
+    if [[ "$pr_response" =~ (https://github\.com/[^[:space:]]+/pull/[0-9]+) ]]; then
+        PR_URL="${BASH_REMATCH[1]}"
+        log_success "Pull request created: ${PR_URL}"
+    else
+        log_warn "Could not extract PR URL from response: $pr_response"
+        PR_URL="$pr_response"
+    fi
+}
+
+# Parse Claude Code output for cost/token information
+parse_claude_cost() {
+    local output_file="$1"
+    
+    log_info "Parsing Claude cost information..."
+    
+    # Claude Code outputs usage stats in various formats
+    # Look for patterns like "Total tokens: X" or "Input: X, Output: Y"
+    
+    local input_tokens=0
+    local output_tokens=0
+    
+    # Try to find token usage in the output
+    # Pattern 1: "input_tokens: X" and "output_tokens: Y"
+    if grep -q "input_tokens" "$output_file" 2>/dev/null; then
+        input_tokens=$(grep -oP 'input_tokens[:\s]+\K\d+' "$output_file" | tail -1 || echo "0")
+        output_tokens=$(grep -oP 'output_tokens[:\s]+\K\d+' "$output_file" | tail -1 || echo "0")
+    fi
+    
+    # Pattern 2: "Token usage:" or "Tokens:"
+    if [ "$input_tokens" = "0" ] && grep -qi "token" "$output_file" 2>/dev/null; then
+        # Try to extract any number near "token" mentions
+        local token_line
+        token_line=$(grep -i "token" "$output_file" | tail -1)
+        if [ -n "$token_line" ]; then
+            # Extract numbers from the line
+            local numbers
+            numbers=$(echo "$token_line" | grep -oP '\d+' | head -2)
+            input_tokens=$(echo "$numbers" | head -1 || echo "0")
+            output_tokens=$(echo "$numbers" | tail -1 || echo "0")
+        fi
+    fi
+    
+    # Accumulate totals
+    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + ${input_tokens:-0}))
+    TOTAL_OUTPUT_TOKENS=$((TOTAL_OUTPUT_TOKENS + ${output_tokens:-0}))
+    
+    log_info "This iteration - Input: ${input_tokens:-0}, Output: ${output_tokens:-0}"
+}
+
+# Calculate estimated cost based on token usage
+calculate_cost() {
+    # Anthropic Claude Sonnet 3.5 pricing (as of 2024):
+    # Input: $3.00 per million tokens
+    # Output: $15.00 per million tokens
+    local input_cost_per_million=3.00
+    local output_cost_per_million=15.00
+    
+    local input_cost
+    local output_cost
+    local total_cost
+    
+    # Calculate costs (using bc for floating point)
+    input_cost=$(echo "scale=4; $TOTAL_INPUT_TOKENS * $input_cost_per_million / 1000000" | bc 2>/dev/null || echo "0")
+    output_cost=$(echo "scale=4; $TOTAL_OUTPUT_TOKENS * $output_cost_per_million / 1000000" | bc 2>/dev/null || echo "0")
+    total_cost=$(echo "scale=4; $input_cost + $output_cost" | bc 2>/dev/null || echo "0")
+    
+    echo "$total_cost"
+}
+
+# Format cost report for display
+format_cost_report() {
+    local total_cost
+    total_cost=$(calculate_cost)
+    
+    cat << EOF
+
+================================================================================
+                           RALPH COST REPORT
+================================================================================
+
+Token Usage:
+  - Input tokens:  ${TOTAL_INPUT_TOKENS}
+  - Output tokens: ${TOTAL_OUTPUT_TOKENS}
+  - Total tokens:  $((TOTAL_INPUT_TOKENS + TOTAL_OUTPUT_TOKENS))
+
+Estimated Cost (Claude Sonnet 3.5 pricing):
+  - Input cost:    \$$(echo "scale=4; $TOTAL_INPUT_TOKENS * 3.00 / 1000000" | bc 2>/dev/null || echo "0.0000")
+  - Output cost:   \$$(echo "scale=4; $TOTAL_OUTPUT_TOKENS * 15.00 / 1000000" | bc 2>/dev/null || echo "0.0000")
+  - TOTAL COST:    \$${total_cost}
+
+================================================================================
+EOF
+}
+
+# Post comment to GitHub issue
+post_issue_comment() {
+    local owner_repo="$1"
+    local issue_id="$2"
+    local pr_url="$3"
+    local cost_info="$4"
+    local success="${5:-true}"
+    
+    log_info "Posting comment to issue #${issue_id}..."
+    
+    local status_emoji status_text
+    if [ "$success" = "true" ]; then
+        status_emoji="white_check_mark"
+        status_text="completed successfully"
+    else
+        status_emoji="warning"
+        status_text="completed with warnings"
+    fi
+    
+    local total_cost
+    total_cost=$(calculate_cost)
+    
+    local comment_body
+    comment_body=$(cat << EOF
+## :robot: Ralph Bot Report
+
+**Status:** :${status_emoji}: Task ${status_text}
+
+### Pull Request
+${pr_url:-"No PR created"}
+
+### Cost Summary
+| Metric | Value |
+|--------|-------|
+| Input Tokens | ${TOTAL_INPUT_TOKENS} |
+| Output Tokens | ${TOTAL_OUTPUT_TOKENS} |
+| **Estimated Cost** | **\$${total_cost}** |
+
+---
+*Automated by [Ralph](https://github.com/decocms/ralph) - Autonomous Claude Code Runner*
+EOF
+)
+    
+    # Escape the comment body for JSON
+    local escaped_body
+    escaped_body=$(echo "$comment_body" | jq -Rs '.')
+    
+    # Post comment using GitHub API
+    local response
+    response=$(curl -s -X POST \
+        -H "Authorization: token ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github.v3+json" \
+        -d "{\"body\": ${escaped_body}}" \
+        "https://api.github.com/repos/${owner_repo}/issues/${issue_id}/comments")
+    
+    # Check if comment was created
+    local comment_url
+    comment_url=$(echo "$response" | jq -r '.html_url // empty')
+    
+    if [ -n "$comment_url" ]; then
+        log_success "Comment posted: ${comment_url}"
+    else
+        log_warn "Could not confirm comment was posted"
+        log_warn "Response: $response"
+    fi
+}
+
 # Main execution
 main() {
     log_info "Starting Ralph - Autonomous Claude Code Runner"
@@ -359,9 +717,32 @@ main() {
     issue_title=$(echo "$issue_json" | jq -r '.title')
     log_success "Fetched issue: ${issue_title}"
     
-    # Setup workspace
+    # Setup workspace and authentication
     setup_ssh
-    clone_repo "$REPO_URL" "$WORKDIR"
+    setup_gh_cli
+    
+    # Check write access and fork if needed
+    fork_repo_if_needed "$target_owner_repo"
+    
+    # Clone the appropriate repo (fork or original)
+    local clone_url
+    if [ "$USING_FORK" = true ]; then
+        clone_url="$FORK_URL"
+        log_info "Cloning from fork: ${clone_url}"
+    else
+        clone_url="$REPO_URL"
+        log_info "Cloning from original: ${clone_url}"
+    fi
+    
+    clone_repo "$clone_url" "$WORKDIR"
+    
+    # If using fork, add upstream remote
+    if [ "$USING_FORK" = true ]; then
+        log_info "Adding upstream remote..."
+        git remote add upstream "$REPO_URL" || true
+        git fetch upstream || true
+    fi
+    
     setup_branch "$BRANCH_NAME"
     
     # Generate prompt
@@ -372,7 +753,11 @@ main() {
     # Main loop
     local iteration=1
     local output_file="${WORKDIR}/claude_output.txt"
+    local all_output_file="${WORKDIR}/claude_all_output.txt"
     local task_complete=false
+    
+    # Initialize all output file
+    : > "$all_output_file"
     
     while [ $iteration -le $MAX_ITERATIONS ]; do
         log_info "=== Iteration ${iteration}/${MAX_ITERATIONS} ==="
@@ -383,6 +768,10 @@ main() {
         else
             log_warn "Claude returned non-zero exit code"
         fi
+        
+        # Append to all output and parse cost
+        cat "$output_file" >> "$all_output_file"
+        parse_claude_cost "$output_file"
         
         # Check for completion
         if is_task_complete "$output_file"; then
@@ -411,16 +800,29 @@ EOF
         fi
     done
     
-    # Commit and push
+    # Commit, push, and create PR
+    local success=true
     if [ "$task_complete" = true ]; then
         commit_and_push "$ISSUE_ID" "$BRANCH_NAME" "$ISSUE_SOURCE"
+        create_pull_request "$ISSUE_ID" "$BRANCH_NAME" "$ISSUE_SOURCE" "$target_owner_repo" "$issue_title"
         log_success "=== Ralph completed successfully! ==="
-        log_info "Branch '${BRANCH_NAME}' is ready for pull request"
     else
         log_warn "Max iterations reached without completion marker"
         log_info "Attempting to commit any changes made..."
         commit_and_push "$ISSUE_ID" "$BRANCH_NAME" "$ISSUE_SOURCE" || true
+        # Still try to create PR even if max iterations reached
+        create_pull_request "$ISSUE_ID" "$BRANCH_NAME" "$ISSUE_SOURCE" "$target_owner_repo" "$issue_title" || true
+        success=false
         log_warn "=== Ralph finished with warnings ==="
+    fi
+    
+    # Print cost report
+    format_cost_report
+    
+    # Post comment to issue
+    post_issue_comment "$issue_owner_repo" "$ISSUE_ID" "$PR_URL" "" "$success"
+    
+    if [ "$success" = false ]; then
         exit 1
     fi
 }

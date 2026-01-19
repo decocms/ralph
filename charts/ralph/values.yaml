@@ -37,6 +37,16 @@ claude:
   maxIterations: 10
   iterationDelay: 5
 
+# Fork and PR settings
+# Ralph automatically detects write access:
+# - If write access exists: pushes directly to repo
+# - If no write access: creates fork and opens PR from fork
+workflow:
+  # Always create a PR (even when pushing to same repo)
+  createPullRequest: true
+  # Post cost summary comment on the issue
+  postIssueComment: true
+
 # Secrets configuration
 secrets:
   # Name of the secret containing github-token and anthropic-api-key
