@@ -387,18 +387,29 @@ setup_branch() {
 run_claude() {
     local prompt_file="$1"
     local output_file="$2"
+    local json_output_file="${output_file%.txt}.jsonl"
     
     log_info "Running Claude Code..."
     
-    # Run Claude with the prompt, capturing output
+    # Run Claude with the prompt, capturing output in stream-json format for accurate cost tracking
     # Using --print for non-interactive mode and --dangerously-skip-permissions for automation
-    # Using --verbose to get token usage stats
+    # Using --output-format stream-json to get structured token/cost data
     claude --print \
            --verbose \
+           --output-format stream-json \
            --dangerously-skip-permissions \
-           "$(cat "$prompt_file")" 2>&1 | tee "$output_file"
+           "$(cat "$prompt_file")" 2>&1 | tee "$json_output_file"
     
-    return ${PIPESTATUS[0]}
+    local exit_code=${PIPESTATUS[0]}
+    
+    # Create human-readable output and check for completion marker in JSON content
+    if [ -f "$json_output_file" ]; then
+        # Extract text content from JSON stream for human-readable output and completion check
+        jq -r 'select(.type == "assistant" or .type == "text" or .type == "result") | .content // .text // .result // empty' "$json_output_file" 2>/dev/null > "$output_file" || \
+        cp "$json_output_file" "$output_file"
+    fi
+    
+    return $exit_code
 }
 
 # Check if task is complete
@@ -536,72 +547,83 @@ Automated implementation by Ralph Bot using Claude Code.
 # Parse Claude Code output for cost/token information
 parse_claude_cost() {
     local output_file="$1"
+    local json_file="${output_file%.txt}.jsonl"
     
     log_info "Parsing Claude cost information..."
     
-    # Claude Code outputs usage stats in various formats
     local input_tokens=0
     local output_tokens=0
+    local cache_creation_tokens=0
+    local cache_read_tokens=0
+    local cost_usd=""
     
-    # Pattern 1: "input_tokens: X" or "input tokens: X"
-    if grep -qiE "input.?tokens" "$output_file" 2>/dev/null; then
-        input_tokens=$(grep -oiE 'input.?tokens[:\s=]+[0-9,]+' "$output_file" | grep -oE '[0-9,]+' | tr -d ',' | tail -1 || echo "0")
-    fi
-    
-    # Pattern 2: "output_tokens: X" or "output tokens: X"  
-    if grep -qiE "output.?tokens" "$output_file" 2>/dev/null; then
-        output_tokens=$(grep -oiE 'output.?tokens[:\s=]+[0-9,]+' "$output_file" | grep -oE '[0-9,]+' | tr -d ',' | tail -1 || echo "0")
-    fi
-    
-    # Pattern 3: Look for "Total cost:" with dollar amount and estimate tokens
-    if [ "$input_tokens" = "0" ] && grep -qiE "total.?cost|cost:" "$output_file" 2>/dev/null; then
-        local cost_line
-        cost_line=$(grep -iE 'total.?cost|cost:' "$output_file" | tail -1)
-        if [ -n "$cost_line" ]; then
-            # Extract dollar amount like $0.05 or 0.05
-            local cost_amount
-            cost_amount=$(echo "$cost_line" | grep -oE '\$?[0-9]+\.?[0-9]*' | head -1 | tr -d '$')
-            if [ -n "$cost_amount" ] && [ "$cost_amount" != "0" ]; then
-                # Estimate tokens from cost (rough: $0.01 ≈ 1000 tokens avg)
-                # This is imprecise but gives a ballpark figure
-                input_tokens=$(echo "scale=0; $cost_amount * 50000" | bc 2>/dev/null || echo "0")
-                output_tokens=0
-                log_info "Estimated tokens from cost: \$${cost_amount}"
+    # Parse from JSON stream output (stream-json format outputs JSONL)
+    if [ -f "$json_file" ]; then
+        log_info "Parsing from JSON stream: $json_file"
+        
+        # Look for usage data - stream-json includes usage stats in result or usage messages
+        # Sum all input_tokens found in the file
+        input_tokens=$(jq -s '[.[] | .usage.input_tokens // .input_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
+        output_tokens=$(jq -s '[.[] | .usage.output_tokens // .output_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
+        
+        # Get cache tokens if present
+        cache_creation_tokens=$(jq -s '[.[] | .usage.cache_creation_input_tokens // .cache_creation_input_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
+        cache_read_tokens=$(jq -s '[.[] | .usage.cache_read_input_tokens // .cache_read_input_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
+        
+        # Try to get cost directly if available
+        cost_usd=$(jq -s '[.[] | .cost_usd // .costUSD // 0] | add' "$json_file" 2>/dev/null || echo "")
+        
+        # If we got null or empty, try looking for a result message with stats
+        if [ "$input_tokens" = "null" ] || [ "$input_tokens" = "0" ] || [ -z "$input_tokens" ]; then
+            local result_line
+            result_line=$(grep -E '"type"\s*:\s*"result"' "$json_file" 2>/dev/null | tail -1)
+            if [ -n "$result_line" ]; then
+                input_tokens=$(echo "$result_line" | jq -r '.usage.input_tokens // .input_tokens // 0' 2>/dev/null || echo "0")
+                output_tokens=$(echo "$result_line" | jq -r '.usage.output_tokens // .output_tokens // 0' 2>/dev/null || echo "0")
+                cost_usd=$(echo "$result_line" | jq -r '.cost_usd // .costUSD // empty' 2>/dev/null || echo "")
             fi
         fi
     fi
     
-    # Pattern 4: Look for usage summary lines like "Usage: 1234 in / 5678 out"
-    if [ "$input_tokens" = "0" ] && grep -qiE "usage|tokens" "$output_file" 2>/dev/null; then
-        local usage_line
-        usage_line=$(grep -iE 'usage|[0-9]+\s*(tokens|in|out)' "$output_file" | tail -1)
-        if [ -n "$usage_line" ]; then
-            # Extract numbers - assume first is input, second is output
-            local nums
-            nums=$(echo "$usage_line" | grep -oE '[0-9,]+' | tr -d ',')
-            input_tokens=$(echo "$nums" | head -1 || echo "0")
-            output_tokens=$(echo "$nums" | sed -n '2p' || echo "0")
+    # Fallback: Try regex patterns on original output if JSON parsing failed
+    if [ "$input_tokens" = "null" ] || [ "$input_tokens" = "0" ] || [ -z "$input_tokens" ]; then
+        log_info "Falling back to regex parsing..."
+        
+        local search_file="$output_file"
+        [ -f "$json_file" ] && search_file="$json_file"
+        
+        if grep -qiE '"input_tokens"' "$search_file" 2>/dev/null; then
+            input_tokens=$(grep -oE '"input_tokens"\s*:\s*[0-9]+' "$search_file" | grep -oE '[0-9]+' | tail -1 || echo "0")
+        fi
+        
+        if grep -qiE '"output_tokens"' "$search_file" 2>/dev/null; then
+            output_tokens=$(grep -oE '"output_tokens"\s*:\s*[0-9]+' "$search_file" | grep -oE '[0-9]+' | tail -1 || echo "0")
         fi
     fi
     
-    # Ensure we have valid numbers
-    input_tokens=${input_tokens:-0}
-    output_tokens=${output_tokens:-0}
-    
-    # Remove any non-numeric characters that might have slipped through
-    input_tokens=$(echo "$input_tokens" | tr -cd '0-9')
-    output_tokens=$(echo "$output_tokens" | tr -cd '0-9')
+    # Clean up values - ensure they're valid numbers
+    input_tokens=$(echo "$input_tokens" | tr -cd '0-9' | head -c 15)
+    output_tokens=$(echo "$output_tokens" | tr -cd '0-9' | head -c 15)
+    cache_creation_tokens=$(echo "$cache_creation_tokens" | tr -cd '0-9' | head -c 15)
+    cache_read_tokens=$(echo "$cache_read_tokens" | tr -cd '0-9' | head -c 15)
     
     # Default to 0 if empty
     input_tokens=${input_tokens:-0}
     output_tokens=${output_tokens:-0}
+    cache_creation_tokens=${cache_creation_tokens:-0}
+    cache_read_tokens=${cache_read_tokens:-0}
     
-    # Accumulate totals
-    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + input_tokens))
+    # Accumulate totals (include cache tokens in input count)
+    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + input_tokens + cache_creation_tokens + cache_read_tokens))
     TOTAL_OUTPUT_TOKENS=$((TOTAL_OUTPUT_TOKENS + output_tokens))
     
-    log_info "This iteration - Input: ${input_tokens}, Output: ${output_tokens}"
+    log_info "This iteration - Input: ${input_tokens}, Output: ${output_tokens}, Cache: ${cache_creation_tokens}+${cache_read_tokens}"
     log_info "Running totals - Input: ${TOTAL_INPUT_TOKENS}, Output: ${TOTAL_OUTPUT_TOKENS}"
+    
+    # Log direct cost if available
+    if [ -n "$cost_usd" ] && [ "$cost_usd" != "null" ] && [ "$cost_usd" != "0" ]; then
+        log_info "Direct cost from Claude: \$${cost_usd}"
+    fi
 }
 
 # Calculate estimated cost based on token usage
