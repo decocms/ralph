@@ -392,7 +392,9 @@ run_claude() {
     
     # Run Claude with the prompt, capturing output
     # Using --print for non-interactive mode and --dangerously-skip-permissions for automation
+    # Using --verbose to get token usage stats
     claude --print \
+           --verbose \
            --dangerously-skip-permissions \
            "$(cat "$prompt_file")" 2>&1 | tee "$output_file"
     
@@ -538,37 +540,68 @@ parse_claude_cost() {
     log_info "Parsing Claude cost information..."
     
     # Claude Code outputs usage stats in various formats
-    # Look for patterns like "Total tokens: X" or "Input: X, Output: Y"
-    
     local input_tokens=0
     local output_tokens=0
     
-    # Try to find token usage in the output
-    # Pattern 1: "input_tokens: X" and "output_tokens: Y"
-    if grep -q "input_tokens" "$output_file" 2>/dev/null; then
-        input_tokens=$(grep -oP 'input_tokens[:\s]+\K\d+' "$output_file" | tail -1 || echo "0")
-        output_tokens=$(grep -oP 'output_tokens[:\s]+\K\d+' "$output_file" | tail -1 || echo "0")
+    # Pattern 1: "input_tokens: X" or "input tokens: X"
+    if grep -qiE "input.?tokens" "$output_file" 2>/dev/null; then
+        input_tokens=$(grep -oiE 'input.?tokens[:\s=]+[0-9,]+' "$output_file" | grep -oE '[0-9,]+' | tr -d ',' | tail -1 || echo "0")
     fi
     
-    # Pattern 2: "Token usage:" or "Tokens:"
-    if [ "$input_tokens" = "0" ] && grep -qi "token" "$output_file" 2>/dev/null; then
-        # Try to extract any number near "token" mentions
-        local token_line
-        token_line=$(grep -i "token" "$output_file" | tail -1)
-        if [ -n "$token_line" ]; then
-            # Extract numbers from the line
-            local numbers
-            numbers=$(echo "$token_line" | grep -oP '\d+' | head -2)
-            input_tokens=$(echo "$numbers" | head -1 || echo "0")
-            output_tokens=$(echo "$numbers" | tail -1 || echo "0")
+    # Pattern 2: "output_tokens: X" or "output tokens: X"  
+    if grep -qiE "output.?tokens" "$output_file" 2>/dev/null; then
+        output_tokens=$(grep -oiE 'output.?tokens[:\s=]+[0-9,]+' "$output_file" | grep -oE '[0-9,]+' | tr -d ',' | tail -1 || echo "0")
+    fi
+    
+    # Pattern 3: Look for "Total cost:" with dollar amount and estimate tokens
+    if [ "$input_tokens" = "0" ] && grep -qiE "total.?cost|cost:" "$output_file" 2>/dev/null; then
+        local cost_line
+        cost_line=$(grep -iE 'total.?cost|cost:' "$output_file" | tail -1)
+        if [ -n "$cost_line" ]; then
+            # Extract dollar amount like $0.05 or 0.05
+            local cost_amount
+            cost_amount=$(echo "$cost_line" | grep -oE '\$?[0-9]+\.?[0-9]*' | head -1 | tr -d '$')
+            if [ -n "$cost_amount" ] && [ "$cost_amount" != "0" ]; then
+                # Estimate tokens from cost (rough: $0.01 ≈ 1000 tokens avg)
+                # This is imprecise but gives a ballpark figure
+                input_tokens=$(echo "scale=0; $cost_amount * 50000" | bc 2>/dev/null || echo "0")
+                output_tokens=0
+                log_info "Estimated tokens from cost: \$${cost_amount}"
+            fi
         fi
     fi
     
-    # Accumulate totals
-    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + ${input_tokens:-0}))
-    TOTAL_OUTPUT_TOKENS=$((TOTAL_OUTPUT_TOKENS + ${output_tokens:-0}))
+    # Pattern 4: Look for usage summary lines like "Usage: 1234 in / 5678 out"
+    if [ "$input_tokens" = "0" ] && grep -qiE "usage|tokens" "$output_file" 2>/dev/null; then
+        local usage_line
+        usage_line=$(grep -iE 'usage|[0-9]+\s*(tokens|in|out)' "$output_file" | tail -1)
+        if [ -n "$usage_line" ]; then
+            # Extract numbers - assume first is input, second is output
+            local nums
+            nums=$(echo "$usage_line" | grep -oE '[0-9,]+' | tr -d ',')
+            input_tokens=$(echo "$nums" | head -1 || echo "0")
+            output_tokens=$(echo "$nums" | sed -n '2p' || echo "0")
+        fi
+    fi
     
-    log_info "This iteration - Input: ${input_tokens:-0}, Output: ${output_tokens:-0}"
+    # Ensure we have valid numbers
+    input_tokens=${input_tokens:-0}
+    output_tokens=${output_tokens:-0}
+    
+    # Remove any non-numeric characters that might have slipped through
+    input_tokens=$(echo "$input_tokens" | tr -cd '0-9')
+    output_tokens=$(echo "$output_tokens" | tr -cd '0-9')
+    
+    # Default to 0 if empty
+    input_tokens=${input_tokens:-0}
+    output_tokens=${output_tokens:-0}
+    
+    # Accumulate totals
+    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + input_tokens))
+    TOTAL_OUTPUT_TOKENS=$((TOTAL_OUTPUT_TOKENS + output_tokens))
+    
+    log_info "This iteration - Input: ${input_tokens}, Output: ${output_tokens}"
+    log_info "Running totals - Input: ${TOTAL_INPUT_TOKENS}, Output: ${TOTAL_OUTPUT_TOKENS}"
 }
 
 # Calculate estimated cost based on token usage

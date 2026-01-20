@@ -52,6 +52,6 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 Generate job name with issue ID
 */}}
 {{- define "ralph.jobName" -}}
-{{- printf "%s-issue-%s" (include "ralph.fullname" .) .Values.job.issueId | trunc 63 | trimSuffix "-" }}
+{{- printf "%s-issue-%s" (include "ralph.fullname" .) (.Values.job.issueId | toString) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
