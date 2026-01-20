@@ -42,6 +42,7 @@ PR_URL=""
 # Cost tracking
 TOTAL_INPUT_TOKENS=0
 TOTAL_OUTPUT_TOKENS=0
+DIRECT_COST=0
 
 # Validate arguments
 if [ $# -lt 3 ] || [ $# -gt 4 ]; then
@@ -387,29 +388,18 @@ setup_branch() {
 run_claude() {
     local prompt_file="$1"
     local output_file="$2"
-    local json_output_file="${output_file%.txt}.jsonl"
     
     log_info "Running Claude Code..."
     
-    # Run Claude with the prompt, capturing output in stream-json format for accurate cost tracking
+    # Run Claude with the prompt, streaming output to terminal and file
     # Using --print for non-interactive mode and --dangerously-skip-permissions for automation
-    # Using --output-format stream-json to get structured token/cost data
+    # Using --verbose to get token usage stats at the end
     claude --print \
            --verbose \
-           --output-format stream-json \
            --dangerously-skip-permissions \
-           "$(cat "$prompt_file")" 2>&1 | tee "$json_output_file"
+           "$(cat "$prompt_file")" 2>&1 | tee "$output_file"
     
-    local exit_code=${PIPESTATUS[0]}
-    
-    # Create human-readable output and check for completion marker in JSON content
-    if [ -f "$json_output_file" ]; then
-        # Extract text content from JSON stream for human-readable output and completion check
-        jq -r 'select(.type == "assistant" or .type == "text" or .type == "result") | .content // .text // .result // empty' "$json_output_file" 2>/dev/null > "$output_file" || \
-        cp "$json_output_file" "$output_file"
-    fi
-    
-    return $exit_code
+    return ${PIPESTATUS[0]}
 }
 
 # Check if task is complete
@@ -547,88 +537,73 @@ Automated implementation by Ralph Bot using Claude Code.
 # Parse Claude Code output for cost/token information
 parse_claude_cost() {
     local output_file="$1"
-    local json_file="${output_file%.txt}.jsonl"
     
-    log_info "Parsing Claude cost information..."
+    log_info "Parsing Claude cost information from verbose output..."
     
     local input_tokens=0
     local output_tokens=0
-    local cache_creation_tokens=0
-    local cache_read_tokens=0
-    local cost_usd=""
+    local total_cost=""
     
-    # Parse from JSON stream output (stream-json format outputs JSONL)
-    if [ -f "$json_file" ]; then
-        log_info "Parsing from JSON stream: $json_file"
-        
-        # Look for usage data - stream-json includes usage stats in result or usage messages
-        # Sum all input_tokens found in the file
-        input_tokens=$(jq -s '[.[] | .usage.input_tokens // .input_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
-        output_tokens=$(jq -s '[.[] | .usage.output_tokens // .output_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
-        
-        # Get cache tokens if present
-        cache_creation_tokens=$(jq -s '[.[] | .usage.cache_creation_input_tokens // .cache_creation_input_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
-        cache_read_tokens=$(jq -s '[.[] | .usage.cache_read_input_tokens // .cache_read_input_tokens // 0] | add' "$json_file" 2>/dev/null || echo "0")
-        
-        # Try to get cost directly if available
-        cost_usd=$(jq -s '[.[] | .cost_usd // .costUSD // 0] | add' "$json_file" 2>/dev/null || echo "")
-        
-        # If we got null or empty, try looking for a result message with stats
-        if [ "$input_tokens" = "null" ] || [ "$input_tokens" = "0" ] || [ -z "$input_tokens" ]; then
-            local result_line
-            result_line=$(grep -E '"type"\s*:\s*"result"' "$json_file" 2>/dev/null | tail -1)
-            if [ -n "$result_line" ]; then
-                input_tokens=$(echo "$result_line" | jq -r '.usage.input_tokens // .input_tokens // 0' 2>/dev/null || echo "0")
-                output_tokens=$(echo "$result_line" | jq -r '.usage.output_tokens // .output_tokens // 0' 2>/dev/null || echo "0")
-                cost_usd=$(echo "$result_line" | jq -r '.cost_usd // .costUSD // empty' 2>/dev/null || echo "")
-            fi
+    # Look for cost summary in verbose output
+    # Claude --verbose typically outputs something like:
+    # "Total cost: $0.55" or "Cost: $0.12"
+    if grep -qiE "total.?cost|^cost:" "$output_file" 2>/dev/null; then
+        local cost_line
+        cost_line=$(grep -iE 'total.?cost|^cost:' "$output_file" | tail -1)
+        if [ -n "$cost_line" ]; then
+            total_cost=$(echo "$cost_line" | grep -oE '\$[0-9]+\.?[0-9]*' | tr -d '$' | head -1)
+            log_info "Found cost in output: \$${total_cost}"
         fi
     fi
     
-    # Fallback: Try regex patterns on original output if JSON parsing failed
-    if [ "$input_tokens" = "null" ] || [ "$input_tokens" = "0" ] || [ -z "$input_tokens" ]; then
-        log_info "Falling back to regex parsing..."
-        
-        local search_file="$output_file"
-        [ -f "$json_file" ] && search_file="$json_file"
-        
-        if grep -qiE '"input_tokens"' "$search_file" 2>/dev/null; then
-            input_tokens=$(grep -oE '"input_tokens"\s*:\s*[0-9]+' "$search_file" | grep -oE '[0-9]+' | tail -1 || echo "0")
-        fi
-        
-        if grep -qiE '"output_tokens"' "$search_file" 2>/dev/null; then
-            output_tokens=$(grep -oE '"output_tokens"\s*:\s*[0-9]+' "$search_file" | grep -oE '[0-9]+' | tail -1 || echo "0")
-        fi
+    # Look for token counts in verbose output
+    # Patterns: "input_tokens: 1234" or "Input tokens: 1,234" or "1234 input tokens"
+    if grep -qiE "input.?tokens" "$output_file" 2>/dev/null; then
+        input_tokens=$(grep -oiE '(input.?tokens[:\s]*[0-9,]+|[0-9,]+\s*input.?tokens)' "$output_file" | grep -oE '[0-9,]+' | tr -d ',' | tail -1 || echo "0")
     fi
     
-    # Clean up values - ensure they're valid numbers
+    if grep -qiE "output.?tokens" "$output_file" 2>/dev/null; then
+        output_tokens=$(grep -oiE '(output.?tokens[:\s]*[0-9,]+|[0-9,]+\s*output.?tokens)' "$output_file" | grep -oE '[0-9,]+' | tr -d ',' | tail -1 || echo "0")
+    fi
+    
+    # If we found cost but not tokens, estimate tokens from cost
+    if [ -n "$total_cost" ] && [ "$input_tokens" = "0" ]; then
+        # Rough estimate: average $9/million tokens → $0.01 = ~1111 tokens
+        input_tokens=$(echo "scale=0; $total_cost * 111111" | bc 2>/dev/null || echo "0")
+        log_info "Estimated tokens from cost: ${input_tokens}"
+    fi
+    
+    # Clean up values
     input_tokens=$(echo "$input_tokens" | tr -cd '0-9' | head -c 15)
     output_tokens=$(echo "$output_tokens" | tr -cd '0-9' | head -c 15)
-    cache_creation_tokens=$(echo "$cache_creation_tokens" | tr -cd '0-9' | head -c 15)
-    cache_read_tokens=$(echo "$cache_read_tokens" | tr -cd '0-9' | head -c 15)
-    
-    # Default to 0 if empty
     input_tokens=${input_tokens:-0}
     output_tokens=${output_tokens:-0}
-    cache_creation_tokens=${cache_creation_tokens:-0}
-    cache_read_tokens=${cache_read_tokens:-0}
     
-    # Accumulate totals (include cache tokens in input count)
-    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + input_tokens + cache_creation_tokens + cache_read_tokens))
+    # Accumulate totals
+    TOTAL_INPUT_TOKENS=$((TOTAL_INPUT_TOKENS + input_tokens))
     TOTAL_OUTPUT_TOKENS=$((TOTAL_OUTPUT_TOKENS + output_tokens))
     
-    log_info "This iteration - Input: ${input_tokens}, Output: ${output_tokens}, Cache: ${cache_creation_tokens}+${cache_read_tokens}"
+    log_info "This iteration - Input: ${input_tokens}, Output: ${output_tokens}"
     log_info "Running totals - Input: ${TOTAL_INPUT_TOKENS}, Output: ${TOTAL_OUTPUT_TOKENS}"
     
-    # Log direct cost if available
-    if [ -n "$cost_usd" ] && [ "$cost_usd" != "null" ] && [ "$cost_usd" != "0" ]; then
-        log_info "Direct cost from Claude: \$${cost_usd}"
+    # Store direct cost if found
+    if [ -n "$total_cost" ]; then
+        # Export for use in reporting (accumulate across iterations)
+        DIRECT_COST=$(echo "scale=4; ${DIRECT_COST:-0} + $total_cost" | bc 2>/dev/null || echo "$total_cost")
+        log_info "Direct cost from Claude: \$${total_cost} (total: \$${DIRECT_COST})"
     fi
 }
 
-# Calculate estimated cost based on token usage
+# Calculate cost - use direct cost from Claude if available, otherwise estimate
 calculate_cost() {
-    # Anthropic Claude Sonnet 3.5 pricing (as of 2024):
+    # If we captured direct cost from Claude's output, use that
+    if [ -n "$DIRECT_COST" ] && [ "$DIRECT_COST" != "0" ]; then
+        echo "$DIRECT_COST"
+        return
+    fi
+    
+    # Fallback: Estimate from token counts
+    # Anthropic Claude Sonnet 4 pricing:
     # Input: $3.00 per million tokens
     # Output: $15.00 per million tokens
     local input_cost_per_million=3.00
@@ -638,7 +613,6 @@ calculate_cost() {
     local output_cost
     local total_cost
     
-    # Calculate costs (using bc for floating point)
     input_cost=$(echo "scale=4; $TOTAL_INPUT_TOKENS * $input_cost_per_million / 1000000" | bc 2>/dev/null || echo "0")
     output_cost=$(echo "scale=4; $TOTAL_OUTPUT_TOKENS * $output_cost_per_million / 1000000" | bc 2>/dev/null || echo "0")
     total_cost=$(echo "scale=4; $input_cost + $output_cost" | bc 2>/dev/null || echo "0")
@@ -651,6 +625,11 @@ format_cost_report() {
     local total_cost
     total_cost=$(calculate_cost)
     
+    local cost_source="estimated"
+    if [ -n "$DIRECT_COST" ] && [ "$DIRECT_COST" != "0" ]; then
+        cost_source="from Claude"
+    fi
+    
     cat << EOF
 
 ================================================================================
@@ -662,9 +641,7 @@ Token Usage:
   - Output tokens: ${TOTAL_OUTPUT_TOKENS}
   - Total tokens:  $((TOTAL_INPUT_TOKENS + TOTAL_OUTPUT_TOKENS))
 
-Estimated Cost (Claude Sonnet 3.5 pricing):
-  - Input cost:    \$$(echo "scale=4; $TOTAL_INPUT_TOKENS * 3.00 / 1000000" | bc 2>/dev/null || echo "0.0000")
-  - Output cost:   \$$(echo "scale=4; $TOTAL_OUTPUT_TOKENS * 15.00 / 1000000" | bc 2>/dev/null || echo "0.0000")
+Cost (${cost_source}):
   - TOTAL COST:    \$${total_cost}
 
 ================================================================================
@@ -693,6 +670,11 @@ post_issue_comment() {
     local total_cost
     total_cost=$(calculate_cost)
     
+    local cost_label="Cost"
+    if [ -z "$DIRECT_COST" ] || [ "$DIRECT_COST" = "0" ]; then
+        cost_label="Estimated Cost"
+    fi
+    
     local comment_body
     comment_body=$(cat << EOF
 ## :robot: Ralph Bot Report
@@ -707,7 +689,7 @@ ${pr_url:-"No PR created"}
 |--------|-------|
 | Input Tokens | ${TOTAL_INPUT_TOKENS} |
 | Output Tokens | ${TOTAL_OUTPUT_TOKENS} |
-| **Estimated Cost** | **\$${total_cost}** |
+| **${cost_label}** | **\$${total_cost}** |
 
 ---
 *Automated by [Ralph](https://github.com/decocms/ralph) - Autonomous Claude Code Runner*
