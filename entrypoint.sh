@@ -104,7 +104,6 @@ fetch_issue() {
     local issue_id="$2"
     
     log_info "Fetching issue #${issue_id} from ${owner_repo}..."
-    log_info "Using token: ${GITHUB_TOKEN:0:10}..."
     
     local issue_response http_code
     issue_response=$(curl -s -w "\n%{http_code}" -H "Authorization: token ${GITHUB_TOKEN}" \
