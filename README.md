@@ -254,6 +254,13 @@ This triggers the workflow to:
 - **Non-root**: Container runs as `node` user (UID 1000)
 - **Isolation**: Each job runs in its own pod
 - **TTL**: Jobs auto-delete after 1 hour
+- **Issue authors**: Only the issue body and comments written by `OWNER`, `MEMBER` or `COLLABORATOR` accounts are passed to Claude. A job for an issue opened by anyone else stops before Claude runs. To change the list, set `TRUSTED_AUTHOR_ASSOCIATIONS` (space-separated) through `extraEnv`:
+
+  ```yaml
+  extraEnv:
+    - name: TRUSTED_AUTHOR_ASSOCIATIONS
+      value: "OWNER MEMBER COLLABORATOR CONTRIBUTOR"
+  ```
 
 ### Required GitHub Token Permissions
 

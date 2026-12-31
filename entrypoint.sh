@@ -12,6 +12,8 @@ set -euo pipefail
 #   MAX_ITERATIONS    - Max loop iterations (default: 10)
 #   ITERATION_DELAY   - Delay between iterations in seconds (default: 5)
 #   WORKDIR           - Working directory (default: /tmp/ralph-workspace)
+#   TRUSTED_AUTHOR_ASSOCIATIONS - Space-separated GitHub author associations whose
+#                       issue text is passed to Claude (default: "OWNER MEMBER COLLABORATOR")
 #
 
 # Colors for output
@@ -31,6 +33,7 @@ MAX_ITERATIONS="${MAX_ITERATIONS:-10}"
 ITERATION_DELAY="${ITERATION_DELAY:-5}"
 WORKDIR="${WORKDIR:-/tmp/ralph-workspace}"
 COMPLETION_MARKER=":::TASK_COMPLETE:::"
+TRUSTED_AUTHOR_ASSOCIATIONS="${TRUSTED_AUTHOR_ASSOCIATIONS:-OWNER MEMBER COLLABORATOR}"
 
 # Fork tracking variables (set during execution)
 USING_FORK=false
@@ -151,6 +154,30 @@ fetch_comments() {
     curl -s -H "Authorization: token ${GITHUB_TOKEN}" \
         -H "Accept: application/vnd.github.v3+json" \
         "https://api.github.com/repos/${owner_repo}/issues/${issue_id}/comments"
+}
+
+# Check whether a GitHub author_association is in TRUSTED_AUTHOR_ASSOCIATIONS
+is_trusted_association() {
+    local association="$1"
+    local trusted
+
+    [ -n "$association" ] || return 1
+    for trusted in $TRUSTED_AUTHOR_ASSOCIATIONS; do
+        if [ "$association" = "$trusted" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Keep only comments written by trusted authors (reads a JSON array on stdin)
+filter_trusted_comments() {
+    jq --arg trusted "$TRUSTED_AUTHOR_ASSOCIATIONS" '
+        ($trusted | split(" ") | map(select(length > 0))) as $allowed
+        | if type == "array"
+          then [ .[] | select((.author_association // "") as $a | $allowed | index($a) != null) ]
+          else []
+          end'
 }
 
 # Generate prompt from issue context
@@ -749,6 +776,22 @@ main() {
     local issue_json comments_json
     issue_json=$(fetch_issue "$issue_owner_repo" "$ISSUE_ID")
     comments_json=$(fetch_comments "$issue_owner_repo" "$ISSUE_ID")
+
+    # Only text from trusted authors reaches Claude
+    local issue_author_association
+    issue_author_association=$(echo "$issue_json" | jq -r '.author_association // ""')
+    if ! is_trusted_association "$issue_author_association"; then
+        log_error "Issue author association '${issue_author_association:-unknown}' is not in TRUSTED_AUTHOR_ASSOCIATIONS (${TRUSTED_AUTHOR_ASSOCIATIONS})"
+        exit 1
+    fi
+
+    local all_comment_count trusted_comment_count
+    all_comment_count=$(echo "$comments_json" | jq 'if type == "array" then length else 0 end')
+    comments_json=$(echo "$comments_json" | filter_trusted_comments)
+    trusted_comment_count=$(echo "$comments_json" | jq 'length')
+    if [ "$trusted_comment_count" -lt "$all_comment_count" ]; then
+        log_warn "Ignoring $((all_comment_count - trusted_comment_count)) comment(s) from authors outside TRUSTED_AUTHOR_ASSOCIATIONS"
+    fi
     
     local issue_title
     issue_title=$(echo "$issue_json" | jq -r '.title')
@@ -864,6 +907,8 @@ EOF
     fi
 }
 
-# Run main
-main
+# Run main (skipped when the script is sourced, e.g. by tests)
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main
+fi
 
